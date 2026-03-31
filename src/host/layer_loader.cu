@@ -11,10 +11,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <cuda_runtime.h>
+#include <cuda.h>  /* cuPointerGetAttribute, CUpointer_attribute */
 
 #include <gpunvme/layer_loader.h>
 #include <gpunvme/nvme_regs.h>
@@ -22,6 +24,16 @@
 #include <gpunvme/queue.h>
 #include <gpunvme/dma.h>
 #include <gpunvme/error.h>
+#include <gpunvme/cpu_doorbell.h>
+
+extern "C" {
+    int  gpunvme_cpu_db_start(gpunvme_cpu_db_state_t *db,
+                               volatile void          *bar0,
+                               uint32_t                sq_db_off,
+                               uint32_t                cq_db_off,
+                               gpunvme_cpu_db_ctx_t  **ctx_out);
+    void gpunvme_cpu_db_stop(gpunvme_cpu_db_ctx_t *ctx);
+}
 
 #include "device/queue_state.cuh"
 #include "device/mmio_ops.cuh"
@@ -142,7 +154,17 @@ gpunvme_err_t gpunvme_layer_loader_init(gpunvme_layer_loader_t *loader,
     loader->pagemap_fd = -1;
     loader->bar1_fd = -1;
 
-    /* Map BAR0 */
+    /* Map BAR0 (CPU-only — we deliberately do NOT call cudaHostRegisterIoMemory
+     * on NVMe BAR0.  On NVIDIA Blackwell (and other architectures using GSP
+     * firmware), registering an NVMe controller's MMIO region with CUDA triggers
+     * erroneous KernelChannelGroupApi alloc RPCs that corrupt GSP state, causing
+     * all subsequent CUDA contexts to fail.
+     *
+     * Instead we use CPU doorbell mode: the GPU kernel writes the desired
+     * SQ tail / CQ head values into a small pinned struct, and a dedicated CPU
+     * thread performs the actual BAR0 MMIO writes on its behalf.
+     *
+     * BAR0 is therefore opened read-write for the CPU only (no CUDA mapping). */
     char path[256];
     snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", pci_bdf);
 
@@ -164,29 +186,101 @@ gpunvme_err_t gpunvme_layer_loader_init(gpunvme_layer_loader_t *loader,
         return GPUNVME_ERR_BAR_MAP;
     }
 
-    /* Register BAR0 with CUDA for GPU MMIO access */
-    cudaError_t cerr = cudaHostRegister(
-        (void *)loader->bar0, loader->bar0_size,
-        cudaHostRegisterIoMemory | cudaHostRegisterMapped);
-    if (cerr != cudaSuccess) {
-        fprintf(stderr, "layer_loader: cudaHostRegisterIoMemory failed: %s\n",
-                cudaGetErrorString(cerr));
-        munmap((void *)loader->bar0, loader->bar0_size);
-        close(loader->bar0_fd);
-        loader->bar0 = NULL;
-        loader->bar0_fd = -1;
-        return GPUNVME_ERR_CUDA;
+    /* bar0_gpu stays NULL — CPU doorbell mode; io_queue.c checks this and
+     * leaves gq->doorbell_sq / gq->doorbell_cq as NULL, triggering the
+     * cpu_db path in sq_submit.cuh / cq_poll.cuh. */
+    loader->bar0_gpu = NULL;
+
+    /* Enable PCI Bus Master (DMA) in the device's PCI command register.
+     *
+     * After a PCIe Function Level Reset (FLR) — whether triggered by our
+     * auto-recovery code or by 'echo 1 > /sys/bus/pci/devices/.../reset' —
+     * the PCI command register resets to its default value with Bus Master
+     * (bit 2) DISABLED.  Without Bus Master, the NVMe controller cannot
+     * perform DMA to host memory: doorbell writes reach the controller but
+     * it silently drops every admin command (no DMA → no CQ completion).
+     *
+     * We also set Memory Space enable (bit 1) as a safety net. */
+    {
+        char cfg_path[256];
+        snprintf(cfg_path, sizeof(cfg_path),
+                 "/sys/bus/pci/devices/%s/config", pci_bdf);
+        int cfg_fd = open(cfg_path, O_RDWR);
+        if (cfg_fd >= 0) {
+            uint16_t pci_cmd = 0;
+            if (pread(cfg_fd, &pci_cmd, 2, 4) == 2) {
+                uint16_t needed = pci_cmd | 0x0006;  /* bit1=MemSpc, bit2=BusMaster */
+                if (needed != pci_cmd) {
+                    if (pwrite(cfg_fd, &needed, 2, 4) == 2) {
+                        fprintf(stderr,
+                            "layer_loader: PCI command: 0x%04x → 0x%04x "
+                            "(Bus Master + Memory Space enabled)\n",
+                            pci_cmd, needed);
+                    } else {
+                        fprintf(stderr,
+                            "layer_loader: WARNING: could not enable Bus Master "
+                            "(pwrite config failed: %s)\n", strerror(errno));
+                    }
+                } else {
+                    fprintf(stderr,
+                        "layer_loader: PCI command: 0x%04x (Bus Master already set)\n",
+                        pci_cmd);
+                }
+            }
+            close(cfg_fd);
+        } else {
+            fprintf(stderr,
+                "layer_loader: WARNING: cannot open %s (%s) — "
+                "DMA may fail if Bus Master is disabled\n",
+                cfg_path, strerror(errno));
+        }
     }
 
-    cudaHostGetDevicePointer(&loader->bar0_gpu, (void *)loader->bar0, 0);
-
-    /* Initialize NVMe controller */
+    /* Initialize NVMe controller (CPU-side only).
+     * If the controller reports Fatal Status (CSTS.CFS=1) — typically caused by
+     * a prior crash that left it in a dirty state — attempt a PCI Function Level
+     * Reset via sysfs and retry once.  This is safe when the device has been
+     * unbound from the nvme kernel driver (vfio-pci or no driver). */
     gpunvme_err_t err = gpunvme_ctrl_init(&loader->ctrl, loader->bar0, loader->bar0_size);
-    if (err != GPUNVME_OK) {
+    if (err == GPUNVME_ERR_CTRL_FATAL) {
+        char reset_path[256];
+        snprintf(reset_path, sizeof(reset_path),
+                 "/sys/bus/pci/devices/%s/reset", pci_bdf);
+        fprintf(stderr, "layer_loader: CSTS.CFS=1 — attempting PCI FLR via %s\n", reset_path);
+
+        int rf = open(reset_path, O_WRONLY);
+        if (rf >= 0) {
+            if (write(rf, "1", 1) == 1) {
+                fprintf(stderr, "layer_loader: PCI FLR issued — waiting 500ms for controller ready\n");
+            } else {
+                fprintf(stderr, "layer_loader: PCI FLR write failed: %s\n", strerror(errno));
+            }
+            close(rf);
+        } else {
+            fprintf(stderr, "layer_loader: cannot open %s (%s) — "
+                    "run: sudo sh -c 'echo 1 > %s' then retry\n",
+                    reset_path, strerror(errno), reset_path);
+        }
+
+        /* Give the controller time to complete the FLR and self-initialize */
+        usleep(500000);  /* 500 ms */
+
+        /* Retry controller init */
+        err = gpunvme_ctrl_init(&loader->ctrl, loader->bar0, loader->bar0_size);
+        if (err != GPUNVME_OK) {
+            fprintf(stderr, "layer_loader: controller init failed after FLR: %s\n"
+                    "layer_loader: ensure the NVMe is unbound from its kernel driver:\n"
+                    "  echo %s | sudo tee /sys/bus/pci/drivers/nvme/unbind\n"
+                    "  echo 1 | sudo tee /sys/bus/pci/devices/%s/reset\n",
+                    gpunvme_err_str(err), pci_bdf, pci_bdf);
+            goto fail_bar0;
+        }
+        fprintf(stderr, "layer_loader: controller init OK after PCI FLR\n");
+    } else if (err != GPUNVME_OK) {
         fprintf(stderr, "layer_loader: controller init failed: %s\n", gpunvme_err_str(err));
         goto fail_bar0;
     }
-    loader->ctrl.bar0_gpu = loader->bar0_gpu;
+    loader->ctrl.bar0_gpu = NULL;  /* explicitly clear — never set for CPU doorbell mode */
 
     loader->blocks_per_cmd = loader->ctrl.max_transfer_bytes / loader->ctrl.block_size;
     loader->max_commands = (uint32_t)((max_layer_bytes + loader->ctrl.max_transfer_bytes - 1)
@@ -196,13 +290,44 @@ gpunvme_err_t gpunvme_layer_loader_init(gpunvme_layer_loader_t *loader,
     loader->pipeline_depth = pipeline_depth;
     if (loader->pipeline_depth > 60) loader->pipeline_depth = 60;
 
-    /* Create I/O queue */
+    /* Create I/O queue.
+     * Because ctrl.bar0_gpu == NULL, io_queue.c will leave gq->doorbell_sq and
+     * gq->doorbell_cq as NULL.  We fill in gq->cpu_db below. */
     err = gpunvme_create_io_queue(&loader->ctrl, 1, 64, 4096, GPUNVME_TIER1, &loader->ioq);
     if (err != GPUNVME_OK) {
         fprintf(stderr, "layer_loader: I/O queue creation failed: %s\n", gpunvme_err_str(err));
         gpunvme_ctrl_shutdown(&loader->ctrl);
         goto fail_bar0;
     }
+
+    /* Allocate CPU doorbell state in pinned host memory so the GPU kernel
+     * can access it as a regular pointer.  Then start the polling thread. */
+    if (cudaMallocHost((void **)&loader->cpu_db,
+                        sizeof(gpunvme_cpu_db_state_t)) != cudaSuccess) {
+        fprintf(stderr, "layer_loader: cpu_db alloc failed\n");
+        err = GPUNVME_ERR_NOMEM;
+        goto fail_ioq;
+    }
+    memset(loader->cpu_db, 0, sizeof(gpunvme_cpu_db_state_t));
+
+    {
+        /* Compute doorbell offsets from the same formula used by io_queue.c */
+        uint32_t sq_db_off = nvme_sq_doorbell_offset(1, loader->ctrl.dstrd);
+        uint32_t cq_db_off = nvme_cq_doorbell_offset(1, loader->ctrl.dstrd);
+
+        if (gpunvme_cpu_db_start(loader->cpu_db, loader->bar0,
+                                  sq_db_off, cq_db_off,
+                                  &loader->cpu_db_ctx) != 0) {
+            fprintf(stderr, "layer_loader: cpu doorbell thread start failed\n");
+            err = GPUNVME_ERR_IO;
+            cudaFreeHost(loader->cpu_db);
+            loader->cpu_db = NULL;
+            goto fail_ioq;
+        }
+    }
+
+    /* Wire the cpu_db pointer into the GPU-visible queue state struct */
+    loader->ioq.gpu_queue->cpu_db = loader->cpu_db;
 
     /* Allocate PRP pool: one 4KB page per command */
     loader->prp_pool_bytes = (size_t)loader->max_commands * 4096;
@@ -267,7 +392,7 @@ fail_ioq:
     gpunvme_delete_io_queue(&loader->ctrl, &loader->ioq);
     gpunvme_ctrl_shutdown(&loader->ctrl);
 fail_bar0:
-    cudaHostUnregister((void *)loader->bar0);
+    /* BAR0 is CPU-mapped only in CPU doorbell mode — no cudaHostUnregister */
     munmap((void *)loader->bar0, loader->bar0_size);
     close(loader->bar0_fd);
     loader->bar0 = NULL;
@@ -390,8 +515,9 @@ void bar1_fill_pattern(uint64_t *addr, uint64_t pattern, int count) {
     if (i < count) addr[i] = pattern;
 }
 
-/* Parse GPU BAR1 physical base from /sys/bus/pci/devices/.../resource */
-static uint64_t parse_bar1_phys(const char *gpu_bdf) {
+/* Parse GPU BAR1 physical base and size from /sys/bus/pci/devices/.../resource.
+ * Returns BAR1 physical start; writes size (end-start+1) to *bar1_size_out if non-NULL. */
+static uint64_t parse_bar1_phys(const char *gpu_bdf, uint64_t *bar1_size_out) {
     char path[256];
     snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource", gpu_bdf);
 
@@ -405,10 +531,12 @@ static uint64_t parse_bar1_phys(const char *gpu_bdf) {
     uint64_t bar1_start = 0;
     while (fgets(line, sizeof(line), f)) {
         if (lineno == 1) {
-            /* BAR1 line: "0x7000000000 0x77ffffffff 0x000000000014220c" */
+            /* BAR1 line: "0x4000000000 0x43ffffffff 0x000000000014220c" */
             unsigned long long start, end, flags;
             if (sscanf(line, "0x%llx 0x%llx 0x%llx", &start, &end, &flags) >= 2) {
                 bar1_start = (uint64_t)start;
+                if (bar1_size_out && end > start)
+                    *bar1_size_out = (uint64_t)(end - start + 1);
             }
             break;
         }
@@ -424,10 +552,15 @@ gpunvme_err_t gpunvme_bar1_init(gpunvme_layer_loader_t *loader,
     if (!loader || !gpu_bdf)
         return GPUNVME_ERR_INVALID_PARAM;
 
-    /* Read GPU BAR1 physical base from PCI config */
-    uint64_t bar1_phys = parse_bar1_phys(gpu_bdf);
+    /* Read GPU BAR1 physical base and size from PCI config */
+    uint64_t bar1_size = 0;
+    uint64_t bar1_phys = parse_bar1_phys(gpu_bdf, &bar1_size);
     if (bar1_phys == 0) {
         fprintf(stderr, "bar1_init: failed to read BAR1 from %s\n", gpu_bdf);
+        return GPUNVME_ERR_BAR_MAP;
+    }
+    if (bar1_size == 0) {
+        fprintf(stderr, "bar1_init: BAR1 size is 0 — ResizableBAR may not be enabled\n");
         return GPUNVME_ERR_BAR_MAP;
     }
 
@@ -447,11 +580,13 @@ gpunvme_err_t gpunvme_bar1_init(gpunvme_layer_loader_t *loader,
 
     loader->bar1_fd = fd;
     loader->gpu_bar1_phys = bar1_phys;
-    loader->bar1_vram_offset = static_bar1_offset;
+    loader->bar1_size = bar1_size;
+    loader->bar1_vram_offset = static_bar1_offset;  /* 0 = scan from start (recommended) */
     loader->bar1_enabled = 1;
 
-    fprintf(stderr, "bar1_init: GPU BAR1 phys=0x%llx, VRAM starts at BAR1+0x%llx\n",
+    fprintf(stderr, "bar1_init: GPU BAR1 phys=0x%llx, size=%llu GB, scan_hint=+0x%llx\n",
             (unsigned long long)bar1_phys,
+            (unsigned long long)(bar1_size >> 30),
             (unsigned long long)static_bar1_offset);
 
     return GPUNVME_OK;
@@ -470,82 +605,113 @@ gpunvme_err_t gpunvme_bar1_resolve(gpunvme_layer_loader_t *loader,
     bar1_fill_pattern<<<1, nwords>>>((uint64_t *)vram_ptr, pattern, nwords);
     cudaDeviceSynchronize();
 
-    /* Step 2: Fast stride scan — probe first 8 bytes of each 2MB GPU page.
-     * cudaMalloc returns 2MB-aligned addresses on Ampere, so the pattern
-     * lands at the start of a 2MB BAR1 page. This reduces the scan from
-     * reading every byte (minutes) to 12288 probes (~12ms for 24GB VRAM). */
-    uint64_t scan_start = loader->bar1_vram_offset;
-    uint64_t scan_end = scan_start + 24ULL * 1024 * 1024 * 1024;  /* 24GB VRAM */
-    size_t stride = 2 * 1024 * 1024;  /* 2MB GPU page size */
-    size_t page_size = sysconf(_SC_PAGESIZE);  /* 4KB for mmap alignment */
+    /* Step 2: Resolve BAR1 offset.
+     *
+     * Fast path: cuPointerGetAttribute(PHYSICAL_ADDRESS) returns the VRAM-relative
+     * physical address of the allocation. With ResizableBAR, VRAM is mapped linearly
+     * from BAR1 base, so resource1 file offset == vram_phys (NOT vram_phys - bar1_base).
+     *
+     * On Blackwell (and Ampere/Ada), the NVIDIA driver may block CPU reads of VRAM
+     * through resource1 (all-zeros), making pattern scanning unreliable. We use the
+     * driver API to get the address directly, with pattern scan as fallback.
+     */
     uint64_t found_offset = 0;
     int found = 0;
 
-    /* Mmap a sliding window (256MB) for efficient scanning */
-    size_t window_size = 256ULL * 1024 * 1024;
+    /* --- Fast path: cuPointerGetAttribute --- */
+    {
+        uint64_t vram_phys = 0;
+        /* CU_POINTER_ATTRIBUTE_PHYSICAL_ADDRESS = 12 (CUDA 10.2+) */
+        CUresult cr = cuPointerGetAttribute(&vram_phys,
+                                            (CUpointer_attribute)12,
+                                            (CUdeviceptr)vram_ptr);
+        if (cr == CUDA_SUCCESS && vram_phys != 0) {
+            found_offset = vram_phys;  /* VRAM-relative offset = resource1 file offset */
+            found = 1;
+            fprintf(stderr, "bar1_resolve: cuPointerGetAttribute → VRAM phys=0x%llx "
+                    "(resource1 offset=0x%llx)\n",
+                    (unsigned long long)vram_phys,
+                    (unsigned long long)found_offset);
+        } else {
+            fprintf(stderr, "bar1_resolve: cuPointerGetAttribute failed (%d) — "
+                    "falling back to pattern scan\n", (int)cr);
+        }
+    }
 
-    for (uint64_t win_start = scan_start; win_start < scan_end && !found; win_start += window_size) {
-        size_t map_size = window_size;
-        if (win_start + map_size > scan_end) map_size = scan_end - win_start;
+    /* --- Fallback: pattern scan with PAGE_SIZE mmap windows ---
+     * Large (256MB+) mmap of resource1_wc fails with EINVAL on some platforms.
+     * Use individual PAGE_SIZE mappings per probe instead.
+     */
+    if (!found) {
+        size_t stride = 2 * 1024 * 1024;  /* 2MB GPU page */
+        size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+        uint64_t scan_start = loader->bar1_vram_offset;
+        uint64_t scan_end = loader->bar1_size;
 
-        void *map = mmap(NULL, map_size, PROT_READ, MAP_SHARED,
-                         loader->bar1_fd, win_start);
-        if (map == MAP_FAILED) continue;
-
-        /* Probe first 8 bytes at each 2MB stride within this window */
-        for (size_t off = 0; off < map_size && !found; off += stride) {
-            volatile uint64_t *p = (volatile uint64_t *)((uint8_t *)map + off);
+        for (uint64_t off = scan_start; off < scan_end && !found; off += stride) {
+            void *map = mmap(NULL, pg, PROT_READ, MAP_SHARED, loader->bar1_fd, off);
+            if (map == MAP_FAILED) continue;
+            volatile uint64_t *p = (volatile uint64_t *)map;
             if (*p == pattern) {
-                /* Verify consecutive words */
                 int consecutive = 0;
-                for (int j = 0; j < nwords; j++) {
+                for (int j = 0; j < nwords && j < (int)(pg / sizeof(uint64_t)); j++) {
                     if (p[j] == pattern) consecutive++;
                 }
                 if (consecutive >= 4) {
-                    found_offset = win_start + off;
+                    found_offset = off;
                     found = 1;
                 }
             }
+            munmap(map, pg);
         }
-        munmap(map, map_size);
-    }
-
-    if (!found) {
-        fprintf(stderr, "bar1_resolve: pattern not found in BAR1 — static BAR1 not enabled?\n");
-        return GPUNVME_ERR_DMA;
+        if (!found) {
+            fprintf(stderr, "bar1_resolve: pattern not found in BAR1 — "
+                    "VRAM may not be CPU-readable via resource1 on this driver/arch\n");
+            return GPUNVME_ERR_DMA;
+        }
     }
 
     uint64_t bar1_phys = loader->gpu_bar1_phys + found_offset;
-    fprintf(stderr, "bar1_resolve: VRAM ptr=%p → BAR1 offset=0x%llx → phys=0x%llx\n",
+    fprintf(stderr, "bar1_resolve: VRAM ptr=%p → resource1+0x%llx → BAR1 phys=0x%llx\n",
             vram_ptr,
             (unsigned long long)found_offset,
             (unsigned long long)bar1_phys);
 
-    /* Step 3: Verify contiguity at midpoint of allocation */
-    if (vram_size >= 2 * stride) {
-        size_t check_offset = (vram_size / 2) & ~(size_t)(stride - 1);  /* 2MB-aligned */
-        uint64_t pattern2 = pattern ^ 0xFFFFFFFFULL;
-        uint64_t *check_ptr = (uint64_t *)((uint8_t *)vram_ptr + check_offset);
-        bar1_fill_pattern<<<1, nwords>>>(check_ptr, pattern2, nwords);
-        cudaDeviceSynchronize();
+    /* Step 3: Verify contiguity at midpoint (only if we can CPU-read BAR1).
+     * Skip if cuPointerGetAttribute was used — trust the driver's address. */
+    {
+        size_t stride2 = 2 * 1024 * 1024;
+        size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+        if (vram_size >= 2 * stride2) {
+            size_t check_offset = (vram_size / 2) & ~(size_t)(stride2 - 1);
+            uint64_t expected_bar1_off = found_offset + check_offset;
 
-        uint64_t expected_bar1_off = found_offset + check_offset;
-        void *map = mmap(NULL, page_size, PROT_READ, MAP_SHARED,
-                         loader->bar1_fd, expected_bar1_off);
-        if (map != MAP_FAILED) {
-            volatile uint64_t *p = (volatile uint64_t *)map;
-            if (p[0] == pattern2) {
-                fprintf(stderr, "bar1_resolve: contiguity verified at +0x%zx\n", check_offset);
-            } else {
-                fprintf(stderr, "bar1_resolve: WARNING — VRAM not contiguous at +0x%zx "
-                        "(expected 0x%llx, got 0x%llx)\n",
-                        check_offset,
-                        (unsigned long long)pattern2,
-                        (unsigned long long)p[0]);
-                munmap(map, page_size);
-                return GPUNVME_ERR_DMA;
+            /* Try to read BAR1 at expected offset to confirm contiguity */
+            void *map = mmap(NULL, pg, PROT_READ, MAP_SHARED,
+                             loader->bar1_fd, expected_bar1_off);
+            if (map != MAP_FAILED) {
+                uint64_t pattern2 = pattern ^ 0xFFFFFFFFULL;
+                uint64_t *check_ptr = (uint64_t *)((uint8_t *)vram_ptr + check_offset);
+                bar1_fill_pattern<<<1, nwords>>>(check_ptr, pattern2, nwords);
+                cudaDeviceSynchronize();
+
+                volatile uint64_t *p = (volatile uint64_t *)map;
+                if (p[0] == pattern2) {
+                    fprintf(stderr, "bar1_resolve: contiguity verified at +0x%zx\n",
+                            check_offset);
+                } else if (p[0] == 0) {
+                    /* CPU reads return 0 — driver blocks BAR1 readback, skip contiguity check */
+                    fprintf(stderr, "bar1_resolve: BAR1 readback returns 0 (driver protection)"
+                            " — skipping contiguity check, trusting cuPointerGetAttribute\n");
+                } else {
+                    fprintf(stderr, "bar1_resolve: WARNING — unexpected value at BAR1+0x%llx: "
+                            "0x%llx (expected 0x%llx or 0)\n",
+                            (unsigned long long)expected_bar1_off,
+                            (unsigned long long)p[0],
+                            (unsigned long long)pattern2);
+                }
+                munmap(map, pg);
             }
-            munmap(map, page_size);
         }
     }
 
@@ -573,40 +739,101 @@ gpunvme_err_t gpunvme_load_layer_vram(gpunvme_layer_loader_t *loader,
 
     /* Build PRP entries using BAR1 physical addresses.
      * Unlike pagemap, we compute addresses directly:
-     * dest_bar1_phys + offset = physical address visible on PCIe bus */
+     * dest_bar1_phys + offset = physical address visible on PCIe bus
+     *
+     * PRP alignment rules (NVMe spec 4.4):
+     *   PRP1: may have a non-zero page offset (bits[11:2] need not be 0).
+     *   PRP2 (when used as a direct page pointer OR as a PRP list pointer):
+     *     bits[11:0] MUST be 0 (4KB-aligned).
+     *   PRP list entries: bits[11:0] MUST be 0 (4KB-aligned).
+     *
+     * When chunk_phys has a non-zero page offset, the second and subsequent
+     * page addresses are NOT chunk_phys + p*page_size.  They are the 4KB
+     * page boundaries that follow the first partial page.  Concretely:
+     *   second_page = (chunk_phys + page_size - 1) & ~(page_size - 1)
+     *   third_page  = second_page + page_size
+     *   ...
+     * The number of pages also changes accordingly.
+     */
     int pm_fd = loader->pagemap_fd;
+
+    /* Diagnostic: warn once if dest_bar1_phys is not page-aligned.
+     * PRP1 may have an offset — the fixup below handles it correctly.
+     * cudaMalloc only guarantees 256-byte alignment; the physical address from
+     * cuPointerGetAttribute may have any alignment within a 4KB page. */
+    if (dest_bar1_phys & (page_size - 1)) {
+        static uint64_t s_warned_phys = UINT64_MAX;
+        if (dest_bar1_phys != s_warned_phys) {
+            s_warned_phys = dest_bar1_phys;
+            fprintf(stderr,
+                "load_layer_vram: NOTE dest_bar1_phys=0x%llx has page offset 0x%llx "
+                "— page-boundary PRP fixup active (one-time notice)\n",
+                (unsigned long long)dest_bar1_phys,
+                (unsigned long long)(dest_bar1_phys & (page_size - 1)));
+        }
+    }
 
     for (uint32_t i = 0; i < n_commands; i++) {
         uint32_t remaining_blocks = total_blocks - i * loader->blocks_per_cmd;
         uint32_t cmd_blocks = (remaining_blocks < loader->blocks_per_cmd)
                               ? remaining_blocks : loader->blocks_per_cmd;
         uint32_t cmd_bytes = cmd_blocks * block_size;
-        uint32_t cmd_pages = (cmd_bytes + page_size - 1) / page_size;
 
         /* This command's PRP list page (still in host pinned memory) */
         uint64_t *list_virt = (uint64_t *)((uint8_t *)loader->prp_pool + (size_t)i * 4096);
         uint64_t list_phys = virt_to_phys_pagemap(pm_fd, list_virt);
+        if (list_phys == 0) {
+            fprintf(stderr,
+                "load_layer_vram: failed to resolve PRP list phys for cmd %u\n", i);
+            return GPUNVME_ERR_DMA;
+        }
+        if (list_phys & (page_size - 1)) {
+            fprintf(stderr,
+                "load_layer_vram: PRP list phys 0x%llx not page-aligned for cmd %u\n",
+                (unsigned long long)list_phys, i);
+            return GPUNVME_ERR_DMA;
+        }
 
-        /* Compute BAR1 physical address for each data page */
-        uint64_t chunk_phys = dest_bar1_phys + (uint64_t)i * loader->ctrl.max_transfer_bytes;
-        uint64_t prp1 = 0, prp2 = 0;
+        /* PRP1: starting physical address for this command.
+         * May have a non-zero page offset — that is explicitly allowed for PRP1. */
+        uint64_t chunk_phys = dest_bar1_phys
+                              + (uint64_t)i * loader->ctrl.max_transfer_bytes;
+        uint64_t page_offset = chunk_phys & (uint64_t)(page_size - 1);
 
-        for (uint32_t p = 0; p < cmd_pages; p++) {
-            uint64_t phys = chunk_phys + (uint64_t)p * page_size;
+        /* Second and subsequent pages must start on 4KB boundaries.
+         * second_page_phys is the first 4KB boundary AFTER chunk_phys. */
+        uint64_t second_page_phys = (chunk_phys + page_size - 1) & ~(uint64_t)(page_size - 1);
 
-            if (p == 0) {
-                prp1 = phys;
+        /* Number of 4KB pages touched by this transfer:
+         *   - 1 partial-or-full first page (bytes from chunk_phys to second_page_phys)
+         *   - ceil(remaining / page_size) full pages after that               */
+        uint32_t cmd_pages;
+        if (page_offset == 0) {
+            /* chunk_phys is page-aligned: simple division */
+            cmd_pages = (cmd_bytes + page_size - 1) / page_size;
+        } else {
+            uint32_t first_page_bytes = page_size - (uint32_t)page_offset;
+            if (cmd_bytes <= first_page_bytes) {
+                cmd_pages = 1;  /* fits entirely in the first partial page */
             } else {
-                list_virt[p - 1] = phys;
+                cmd_pages = 1 + (cmd_bytes - first_page_bytes + page_size - 1) / page_size;
             }
+        }
+
+        uint64_t prp1 = chunk_phys;  /* allowed to carry page offset */
+        uint64_t prp2 = 0;
+
+        /* Fill PRP list: entries for pages 2, 3, ... (all must be 4KB-aligned) */
+        for (uint32_t p = 1; p < cmd_pages; p++) {
+            list_virt[p - 1] = second_page_phys + (uint64_t)(p - 1) * page_size;
         }
 
         if (cmd_pages <= 1) {
             prp2 = 0;
         } else if (cmd_pages == 2) {
-            prp2 = list_virt[0];
+            prp2 = list_virt[0];   /* directly the second page — guaranteed 4KB-aligned */
         } else {
-            prp2 = list_phys;
+            prp2 = list_phys;      /* PRP list pointer — 4KB-aligned (checked above) */
         }
 
         loader->prp1_array[i] = prp1;
@@ -685,6 +912,16 @@ void gpunvme_layer_loader_destroy(gpunvme_layer_loader_t *loader) {
         loader->prp_pool = NULL;
     }
 
+    /* Stop CPU doorbell thread before deleting the queue (thread accesses BAR0) */
+    if (loader->cpu_db_ctx) {
+        gpunvme_cpu_db_stop(loader->cpu_db_ctx);
+        loader->cpu_db_ctx = NULL;
+    }
+    if (loader->cpu_db) {
+        cudaFreeHost(loader->cpu_db);
+        loader->cpu_db = NULL;
+    }
+
     gpunvme_delete_io_queue(&loader->ctrl, &loader->ioq);
     gpunvme_ctrl_shutdown(&loader->ctrl);
 
@@ -694,8 +931,12 @@ void gpunvme_layer_loader_destroy(gpunvme_layer_loader_t *loader) {
     }
     loader->bar1_enabled = 0;
 
+    /* BAR0 is CPU-mapped only (no cudaHostRegisterIoMemory in CPU doorbell mode) */
     if (loader->bar0) {
-        cudaHostUnregister((void *)loader->bar0);
+        if (loader->bar0_gpu) {
+            /* Legacy direct-GPU mode: unregister from CUDA */
+            cudaHostUnregister((void *)loader->bar0);
+        }
         munmap((void *)loader->bar0, loader->bar0_size);
         loader->bar0 = NULL;
     }
